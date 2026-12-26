@@ -1,9 +1,12 @@
 package app.vibegram.extension.settings;
 
+import android.app.Activity;
 import android.content.Context;
 import app.vibegram.extension.BuildConfig;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -14,8 +17,8 @@ import java.util.Set;
  * Central multi-level declarative registry for VibeGram Settings.
  *
  * Level 1 (root screen): ordered list of categories
- * (Privacy -> Chats -> Appearance -> ... -> About).
- * Level 2 (group screen): ordered list of sections and items inside each category.
+ * (Ghost Mode -> Content -> Appearance -> ... -> About).
+ * Level 2 (group screen): sections sorted by their declared order inside each category.
  *
  * All user-facing strings resolve dynamically via VibeGramStrings so switching
  * Telegram's in-app language updates every screen without restarting the app.
@@ -32,19 +35,6 @@ public final class VibeGramSettingsRegistry {
             CATEGORY_APPEARANCE
     };
 
-    private static final String[] PREFERRED_PRIVACY_SECTION_ORDER = new String[] {
-            "vibegram_privacy_master",
-            "vibegram_privacy_filters",
-            "vibegram_privacy_deferred",
-            "vibegram_privacy_status"
-    };
-
-    private static final String[] PREFERRED_APPEARANCE_SECTION_ORDER = new String[] {
-            "vibegram_appearance_theme",
-            "vibegram_appearance_indicator",
-            "vibegram_appearance_state"
-    };
-
     // Verified in resources.arsc of Telegram Android 13.4.6 (build 74211): drawable/settings_features.
     private static final int ICON_SETTINGS_FEATURES = 0x7f0807da;
     private static final int ICON_SETTINGS_CHAT = 0x7f0807d6;
@@ -59,16 +49,28 @@ public final class VibeGramSettingsRegistry {
         void onReset(Context context);
     }
 
+    public interface DiagnosticProvider {
+        void appendDiagnostics(Context context, StringBuilder sb);
+    }
+
+    public interface ConfirmResetHandler {
+        void confirmReset(Activity activity, Runnable onConfirmed);
+    }
+
     private static final Object LOCK = new Object();
     private static final Map<String, MutableCategory> REGISTERED_CATEGORIES =
             new LinkedHashMap<String, MutableCategory>();
     private static final Set<String> REGISTERED_MODULES = new LinkedHashSet<String>();
     private static final List<ResetListener> RESET_LISTENERS = new ArrayList<ResetListener>();
+    private static final List<DiagnosticProvider> DIAGNOSTIC_PROVIDERS =
+            new ArrayList<DiagnosticProvider>();
 
     private static volatile VibeGramSettingItem.ValueProvider themeModeProvider;
     private static volatile VibeGramSettingsCategory.ScreenFactory aboutScreenFactory;
     private static volatile VibeGramSettingsCategory.ScreenFactory chatsScreenFactory;
     private static volatile VibeGramSettingsCategory.ScreenFactory appearanceScreenFactory;
+    private static volatile ConfirmResetHandler confirmResetHandler;
+    private static volatile WeakReference<Activity> hostActivityRef;
     private static volatile boolean resetFeedbackShown;
     private static volatile boolean diagnosticsCopiedShown;
     private static volatile boolean bugReportFallbackCopied;
@@ -77,11 +79,6 @@ public final class VibeGramSettingsRegistry {
 
     static {
         List<VibeGramSettingItem> infoItems = new ArrayList<VibeGramSettingItem>();
-        infoItems.add(VibeGramSettingItem.info(
-                "vibegram_about_project",
-                VibeGramStrings.text("Проект", "Project"),
-                "VibeGram"
-        ));
         infoItems.add(VibeGramSettingItem.info(
                 "vibegram_about_version",
                 VibeGramStrings.text("Версия патча", "Patch version"),
@@ -93,24 +90,9 @@ public final class VibeGramSettingsRegistry {
                 "13.4.6 (74211)"
         ));
         infoItems.add(VibeGramSettingItem.info(
-                "vibegram_about_modules",
-                VibeGramStrings.text("Подключённые модули", "Loaded modules"),
-                new VibeGramSettingItem.ValueProvider() {
-                    @Override
-                    public CharSequence getValue(Context context) {
-                        return String.valueOf(getRegisteredModuleCount());
-                    }
-                }
-        ));
-        infoItems.add(VibeGramSettingItem.info(
-                "vibegram_about_theme",
-                VibeGramStrings.text("Оформление", "Appearance"),
-                new VibeGramSettingItem.ValueProvider() {
-                    @Override
-                    public CharSequence getValue(Context context) {
-                        return getThemeModeLabel(context);
-                    }
-                }
+                "vibegram_about_license",
+                VibeGramStrings.text("Лицензия", "License"),
+                "GPL-3.0-only"
         ));
 
         List<VibeGramSettingItem> feedbackItems = new ArrayList<VibeGramSettingItem>();
@@ -187,8 +169,8 @@ public final class VibeGramSettingsRegistry {
                 }
         ));
 
-        List<VibeGramSettingItem> controlItems = new ArrayList<VibeGramSettingItem>();
-        controlItems.add(VibeGramSettingItem.action(
+        List<VibeGramSettingItem> resetItems = new ArrayList<VibeGramSettingItem>();
+        resetItems.add(VibeGramSettingItem.action(
                 "vibegram_about_reset",
                 VibeGramStrings.text("Сбросить настройки VibeGram", "Reset VibeGram settings"),
                 new VibeGramSettingItem.ValueProvider() {
@@ -196,73 +178,83 @@ public final class VibeGramSettingsRegistry {
                     public CharSequence getValue(Context context) {
                         return resetFeedbackShown
                                 ? VibeGramStrings.pick("Сброшено", "Reset")
-                                : VibeGramStrings.pick("По умолчанию", "Defaults");
+                                : "";
                     }
                 },
                 new VibeGramSettingItem.OnActionClickListener() {
                     @Override
-                    public void onClick(Context context, Runnable refreshList) {
-                        resetAllSettings(context);
-                        diagnosticsCopiedShown = false;
-                        bugReportFallbackCopied = false;
-                        resetFeedbackShown = true;
-                        if (refreshList != null) {
-                            refreshList.run();
+                    public void onClick(final Context context, final Runnable refreshList) {
+                        final Runnable performReset = new Runnable() {
+                            @Override
+                            public void run() {
+                                resetAllSettings(context);
+                                diagnosticsCopiedShown = false;
+                                bugReportFallbackCopied = false;
+                                resetFeedbackShown = true;
+                                if (refreshList != null) {
+                                    refreshList.run();
+                                }
+                            }
+                        };
+                        Activity activity = getHostActivity();
+                        ConfirmResetHandler handler = confirmResetHandler;
+                        if (handler != null && activity != null) {
+                            handler.confirmReset(activity, performReset);
+                        } else {
+                            performReset.run();
                         }
                     }
                 }
         ));
 
-        List<VibeGramSettingItem> descriptionItems = new ArrayList<VibeGramSettingItem>();
-        descriptionItems.add(VibeGramSettingItem.info(
-                "vibegram_about_format",
-                VibeGramStrings.text("Формат", "Format"),
-                "Morphe MPP"
-        ));
-        descriptionItems.add(VibeGramSettingItem.info(
-                "vibegram_about_license",
-                VibeGramStrings.text("Лицензия", "License"),
-                "GPL-3.0-only"
-        ));
-
         List<VibeGramSettingsSection> sections = new ArrayList<VibeGramSettingsSection>();
         sections.add(new VibeGramSettingsSection(
                 "vibegram_about_info",
+                10,
                 VibeGramStrings.text("Сведения", "Details"),
-                null,
-                infoItems
-        ));
-        sections.add(new VibeGramSettingsSection(
-                "vibegram_about_feedback",
-                VibeGramStrings.text("Обратная связь", "Feedback"),
-                VibeGramStrings.text(
-                        "Форма ошибки автоматически подставляет только технические данные (версии, устройство и состояние тумблеров) — без аккаунтов и переписок.",
-                        "The bug form prefills only technical data (versions, device, and toggle states) — never accounts, chats, or personal info."
-                ),
-                feedbackItems
-        ));
-        sections.add(new VibeGramSettingsSection(
-                "vibegram_about_controls",
-                VibeGramStrings.text("Управление", "Management"),
-                VibeGramStrings.text(
-                        "Возвращает все параметры патчей VibeGram к значениям по умолчанию без перезапуска Telegram.",
-                        "Restores all VibeGram patch settings to their default values without restarting Telegram."
-                ),
-                controlItems
-        ));
-        sections.add(new VibeGramSettingsSection(
-                "vibegram_about_description",
-                VibeGramStrings.text("Описание", "Description"),
                 VibeGramStrings.text(
                         "Независимый набор патчей для Telegram Android с нативным интерфейсом и поддержкой тем Telegram.",
                         "An independent patch suite for Telegram Android with native UI and Telegram theme support."
                 ),
-                descriptionItems
+                infoItems
+        ));
+        sections.add(new VibeGramSettingsSection(
+                "vibegram_about_feedback",
+                20,
+                VibeGramStrings.text("Обратная связь", "Feedback"),
+                VibeGramStrings.text(
+                        "Форма ошибки автоматически подставляет только технические данные (версии, устройство, модули и тумблеры) — без аккаунтов и переписок.",
+                        "The bug form prefills only technical data (versions, device, modules, and toggles) — never accounts, chats, or personal info."
+                ),
+                feedbackItems
+        ));
+        sections.add(new VibeGramSettingsSection(
+                "vibegram_about_reset",
+                30,
+                VibeGramStrings.text("Сброс", "Reset"),
+                VibeGramStrings.text(
+                        "Возвращает все параметры патчей VibeGram к значениям по умолчанию.",
+                        "Restores all VibeGram patch settings to their default values."
+                ),
+                resetItems
         ));
         ABOUT_SECTIONS = Collections.unmodifiableList(sections);
     }
 
     private VibeGramSettingsRegistry() {
+    }
+
+    public static void setHostActivity(Activity activity) {
+        hostActivityRef = activity != null ? new WeakReference<Activity>(activity) : null;
+    }
+
+    public static Activity getHostActivity() {
+        WeakReference<Activity> ref = hostActivityRef;
+        return ref != null ? ref.get() : null;
+    }
+
+    public static void setConfirmResetHandler(ConfirmResetHandler handler) {
+        confirmResetHandler = handler;
     }
 
     public static void registerPatchModule(String moduleId) {
@@ -294,6 +286,25 @@ public final class VibeGramSettingsRegistry {
             if (!RESET_LISTENERS.contains(listener)) {
                 RESET_LISTENERS.add(listener);
             }
+        }
+    }
+
+    public static void registerDiagnosticProvider(DiagnosticProvider provider) {
+        if (provider == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (!DIAGNOSTIC_PROVIDERS.contains(provider)) {
+                DIAGNOSTIC_PROVIDERS.add(provider);
+            }
+        }
+    }
+
+    public static List<DiagnosticProvider> getDiagnosticProviders() {
+        synchronized (LOCK) {
+            return Collections.unmodifiableList(
+                    new ArrayList<DiagnosticProvider>(DIAGNOSTIC_PROVIDERS)
+            );
         }
     }
 
@@ -350,6 +361,28 @@ public final class VibeGramSettingsRegistry {
     }
 
     /**
+     * Ensures the shared Level-1 "Content" category exists with consistent icon, color,
+     * screen factory, and dynamic subtitle listing active content features.
+     */
+    public static void ensureChatsCategory() {
+        registerCategory(
+                CATEGORY_CHATS,
+                VibeGramStrings.text("Контент", "Content"),
+                new VibeGramSettingItem.ValueProvider() {
+                    @Override
+                    public CharSequence getValue(Context context) {
+                        return buildContentCategorySubtitle(context);
+                    }
+                },
+                "settings_folders",
+                ICON_SETTINGS_CHAT,
+                CHATS_COLOR_TOP,
+                CHATS_COLOR_BOTTOM,
+                chatsScreenFactory
+        );
+    }
+
+    /**
      * Ensures the shared Level-1 "Appearance" category exists with consistent icon, color,
      * screen factory, and dynamic theme-mode subtitle even when AMOLED Theme is not installed.
      */
@@ -371,60 +404,56 @@ public final class VibeGramSettingsRegistry {
         );
     }
 
-    /**
-     * Ensures the shared Level-1 "Chats" category exists with consistent icon, color,
-     * screen factory, and dynamic subtitle counting active toggles inside it.
-     */
-    public static void ensureChatsCategory() {
-        registerCategory(
-                CATEGORY_CHATS,
-                VibeGramStrings.text("Чаты", "Chats"),
-                new VibeGramSettingItem.ValueProvider() {
-                    @Override
-                    public CharSequence getValue(Context context) {
-                        return buildChatsCategorySubtitle(context);
-                    }
-                },
-                "settings_folders",
-                ICON_SETTINGS_CHAT,
-                CHATS_COLOR_TOP,
-                CHATS_COLOR_BOTTOM,
-                chatsScreenFactory
-        );
-    }
-
-    private static CharSequence buildChatsCategorySubtitle(Context context) {
-        VibeGramSettingsCategory chats = getCategory(CATEGORY_CHATS);
-        if (chats == null) {
-            return VibeGramStrings.pick("Настройки чатов", "Chat settings");
+    private static CharSequence buildContentCategorySubtitle(Context context) {
+        VibeGramSettingsCategory content = getCategory(CATEGORY_CHATS);
+        if (content == null) {
+            return VibeGramStrings.pick("Настройки контента", "Content settings");
         }
-        int totalToggles = 0;
-        int enabledToggles = 0;
-        List<VibeGramSettingsSection> sections = chats.getSections();
+        List<String> activeNames = new ArrayList<String>(4);
+        List<VibeGramSettingsSection> sections = content.getSections();
         for (int s = 0; s < sections.size(); s++) {
             List<VibeGramSettingItem> items = sections.get(s).getItems();
             for (int i = 0; i < items.size(); i++) {
                 VibeGramSettingItem item = items.get(i);
-                if (item.getType() == VibeGramSettingItem.Type.TOGGLE) {
-                    totalToggles++;
-                    if (VibeGramSettingsStore.getBoolean(context, item.getKey(), item.getDefaultBoolean())) {
-                        enabledToggles++;
-                    }
+                if (item.getType() == VibeGramSettingItem.Type.TOGGLE
+                        && VibeGramSettingsStore.getBoolean(
+                                context,
+                                item.getKey(),
+                                item.getDefaultBoolean()
+                        )) {
+                    activeNames.add(shortContentLabel(item.getKey(), item.getTitle()));
                 }
             }
         }
-        if (totalToggles == 0) {
-            return VibeGramStrings.pick("Настройки чатов", "Chat settings");
+        if (activeNames.isEmpty()) {
+            return VibeGramStrings.pick("Стандарт", "Default");
         }
-        if (enabledToggles == 0) {
-            return VibeGramStrings.pick("Выкл", "Off");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < activeNames.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(activeNames.get(i));
         }
-        return VibeGramStrings.pick("Активно: ", "Active: ") + enabledToggles + "/" + totalToggles;
+        return sb.toString();
     }
 
-    /**
-     * Registers or updates a Level-1 category metadata and screen factory.
-     */
+    private static String shortContentLabel(String key, String fallback) {
+        if ("hide_sponsored_messages".equals(key)) {
+            return VibeGramStrings.pick("Реклама", "Ads");
+        }
+        if ("hide_stories".equals(key)) {
+            return VibeGramStrings.pick("Истории", "Stories");
+        }
+        if ("unlock_copy_forward".equals(key)) {
+            return VibeGramStrings.pick("Копирование", "Copy");
+        }
+        if ("unlock_screenshots".equals(key)) {
+            return VibeGramStrings.pick("Скриншоты", "Screenshots");
+        }
+        return fallback;
+    }
+
     public static void registerCategory(
             String categoryId,
             String title,
@@ -490,9 +519,6 @@ public final class VibeGramSettingsRegistry {
         }
     }
 
-    /**
-     * Registers or updates a setting item inside a section of a specific Level-1 category.
-     */
     public static void registerSectionItem(
             String categoryId,
             String sectionId,
@@ -503,6 +529,7 @@ public final class VibeGramSettingsRegistry {
         registerSectionItem(
                 categoryId,
                 sectionId,
+                VibeGramSettingsSection.DEFAULT_ORDER,
                 VibeGramStrings.literal(sectionTitle),
                 VibeGramStrings.literal(sectionFooter),
                 item
@@ -512,6 +539,24 @@ public final class VibeGramSettingsRegistry {
     public static void registerSectionItem(
             String categoryId,
             String sectionId,
+            VibeGramStrings.TextProvider sectionTitleProvider,
+            VibeGramStrings.TextProvider sectionFooterProvider,
+            VibeGramSettingItem item
+    ) {
+        registerSectionItem(
+                categoryId,
+                sectionId,
+                VibeGramSettingsSection.DEFAULT_ORDER,
+                sectionTitleProvider,
+                sectionFooterProvider,
+                item
+        );
+    }
+
+    public static void registerSectionItem(
+            String categoryId,
+            String sectionId,
+            int sectionOrder,
             VibeGramStrings.TextProvider sectionTitleProvider,
             VibeGramStrings.TextProvider sectionFooterProvider,
             VibeGramSettingItem item
@@ -529,14 +574,16 @@ public final class VibeGramSettingsRegistry {
                         : VibeGramStrings.literal(categoryId);
                 REGISTERED_CATEGORIES.put(categoryId, category);
             }
-            category.putSectionItem(sectionId, sectionTitleProvider, sectionFooterProvider, item);
+            category.putSectionItem(
+                    sectionId,
+                    sectionOrder,
+                    sectionTitleProvider,
+                    sectionFooterProvider,
+                    item
+            );
         }
     }
 
-    /**
-     * Returns all Level-1 categories for the root VibeGram Settings screen
-     * in a predictable Telegram-like order.
-     */
     public static List<VibeGramSettingsCategory> getCategories() {
         List<VibeGramSettingsCategory> result = new ArrayList<VibeGramSettingsCategory>();
         Set<String> added = new LinkedHashSet<String>();
@@ -560,9 +607,6 @@ public final class VibeGramSettingsRegistry {
         return Collections.unmodifiableList(result);
     }
 
-    /**
-     * Finds a specific category by its stable ID for rendering its Level-2 group screen.
-     */
     public static VibeGramSettingsCategory getCategory(String categoryId) {
         if (CATEGORY_ABOUT.equals(categoryId)) {
             return buildAboutCategory();
@@ -605,6 +649,7 @@ public final class VibeGramSettingsRegistry {
         int iconColorBottom = ABOUT_COLOR_BOTTOM;
         VibeGramSettingsCategory.ScreenFactory screenFactory;
         final Map<String, MutableSection> sections = new LinkedHashMap<String, MutableSection>();
+        int nextSeq = 0;
 
         MutableCategory(String id) {
             this.id = id;
@@ -612,15 +657,25 @@ public final class VibeGramSettingsRegistry {
 
         void putSectionItem(
                 String sectionId,
+                int order,
                 VibeGramStrings.TextProvider sectionTitleProvider,
                 VibeGramStrings.TextProvider sectionFooterProvider,
                 VibeGramSettingItem item
         ) {
             MutableSection section = sections.get(sectionId);
             if (section == null) {
-                section = new MutableSection(sectionId, sectionTitleProvider, sectionFooterProvider);
+                section = new MutableSection(
+                        sectionId,
+                        order,
+                        nextSeq++,
+                        sectionTitleProvider,
+                        sectionFooterProvider
+                );
                 sections.put(sectionId, section);
             } else {
+                if (order != VibeGramSettingsSection.DEFAULT_ORDER) {
+                    section.order = order;
+                }
                 if (sectionTitleProvider != null) {
                     section.titleProvider = sectionTitleProvider;
                 }
@@ -632,28 +687,24 @@ public final class VibeGramSettingsRegistry {
         }
 
         VibeGramSettingsCategory toImmutable() {
-            List<VibeGramSettingsSection> list = new ArrayList<VibeGramSettingsSection>();
-            Set<String> added = new LinkedHashSet<String>();
-            String[] preferredOrder = null;
-            if (CATEGORY_PRIVACY.equals(id)) {
-                preferredOrder = PREFERRED_PRIVACY_SECTION_ORDER;
-            } else if (CATEGORY_APPEARANCE.equals(id)) {
-                preferredOrder = PREFERRED_APPEARANCE_SECTION_ORDER;
-            }
-            if (preferredOrder != null) {
-                for (int i = 0; i < preferredOrder.length; i++) {
-                    String preferredId = preferredOrder[i];
-                    MutableSection section = sections.get(preferredId);
-                    if (section != null && !section.items.isEmpty()) {
-                        list.add(section.toImmutable());
-                        added.add(preferredId);
-                    }
-                }
-            }
+            List<MutableSection> ordered = new ArrayList<MutableSection>();
             for (MutableSection section : sections.values()) {
-                if (!added.contains(section.id) && !section.items.isEmpty()) {
-                    list.add(section.toImmutable());
+                if (!section.items.isEmpty()) {
+                    ordered.add(section);
                 }
+            }
+            Collections.sort(ordered, new Comparator<MutableSection>() {
+                @Override
+                public int compare(MutableSection a, MutableSection b) {
+                    if (a.order != b.order) {
+                        return a.order < b.order ? -1 : 1;
+                    }
+                    return a.seq < b.seq ? -1 : (a.seq > b.seq ? 1 : 0);
+                }
+            });
+            List<VibeGramSettingsSection> list = new ArrayList<VibeGramSettingsSection>(ordered.size());
+            for (int i = 0; i < ordered.size(); i++) {
+                list.add(ordered.get(i).toImmutable());
             }
             return new VibeGramSettingsCategory(
                     id,
@@ -671,16 +722,22 @@ public final class VibeGramSettingsRegistry {
 
     private static final class MutableSection {
         final String id;
+        int order;
+        final int seq;
         VibeGramStrings.TextProvider titleProvider;
         VibeGramStrings.TextProvider footerProvider;
         final List<VibeGramSettingItem> items = new ArrayList<VibeGramSettingItem>();
 
         MutableSection(
                 String id,
+                int order,
+                int seq,
                 VibeGramStrings.TextProvider titleProvider,
                 VibeGramStrings.TextProvider footerProvider
         ) {
             this.id = id;
+            this.order = order;
+            this.seq = seq;
             this.titleProvider = titleProvider;
             this.footerProvider = footerProvider;
         }
@@ -699,7 +756,7 @@ public final class VibeGramSettingsRegistry {
         }
 
         VibeGramSettingsSection toImmutable() {
-            return new VibeGramSettingsSection(id, titleProvider, footerProvider, items);
+            return new VibeGramSettingsSection(id, order, titleProvider, footerProvider, items);
         }
     }
 }

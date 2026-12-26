@@ -103,19 +103,26 @@ public class VibeGramSettingsGroupScreen extends s4c implements Runnable {
             }
 
             List<VibeGramSettingItem> sectionItems = section.getItems();
+            int visibleCount = 0;
             for (int i = 0; i < sectionItems.size(); i++) {
                 VibeGramSettingItem item = sectionItems.get(i);
+                if (!item.isVisible(context)) {
+                    continue;
+                }
                 int rowId = nextId++;
                 renderedItems.put(rowId, item);
 
                 h3c row = buildRow(context, rowId, item);
                 if (row != null) {
                     items.add(row);
+                    visibleCount++;
                 }
             }
 
-            String footer = section.getFooter();
-            items.add(h3c.D(footer != null && footer.length() > 0 ? footer : null));
+            if (visibleCount > 0) {
+                String footer = section.getFooter();
+                items.add(h3c.D(footer != null && footer.length() > 0 ? footer : null));
+            }
         }
     }
 
@@ -150,6 +157,7 @@ public class VibeGramSettingsGroupScreen extends s4c implements Runnable {
         if (setting == null) {
             return;
         }
+        VibeGramSettingsRegistry.setHostActivity(getParentActivity());
         Context context = resolveContext();
         VibeGramSettingItem.Type type = setting.getType();
         if (type == VibeGramSettingItem.Type.TOGGLE) {

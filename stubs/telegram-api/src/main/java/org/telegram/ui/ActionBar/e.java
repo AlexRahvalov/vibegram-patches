@@ -1,5 +1,6 @@
 package org.telegram.ui.ActionBar;
 
+import android.app.Activity;
 import android.content.Context;
 import android.os.Bundle;
 import android.view.View;
@@ -19,6 +20,10 @@ public abstract class e {
     }
 
     public Context getContext() {
+        return null;
+    }
+
+    public Activity getParentActivity() {
         return null;
     }
 

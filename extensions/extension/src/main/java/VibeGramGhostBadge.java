@@ -5,6 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.SpannableStringBuilder;
 import android.widget.TextView;
+import app.vibegram.extension.settings.VibeGramDiagnostics;
 import app.vibegram.extension.settings.VibeGramGhostBadgeDrawable;
 import app.vibegram.extension.settings.VibeGramLog;
 import app.vibegram.extension.settings.VibeGramSettingItem;
@@ -25,6 +26,7 @@ import org.telegram.ui.ActionBar.e;
  */
 public final class VibeGramGhostBadge implements
         VibeGramSettingsRegistry.ResetListener,
+        VibeGramSettingsRegistry.DiagnosticProvider,
         Runnable {
     public static final String KEY_SHOW_GHOST_BADGE = "ghost_show_badge";
 
@@ -78,16 +80,18 @@ public final class VibeGramGhostBadge implements
 
         VibeGramSettingsRegistry.registerPatchModule("ghost_mode_indicator");
         VibeGramSettingsRegistry.registerResetListener(INSTANCE);
+        VibeGramSettingsRegistry.registerDiagnosticProvider(INSTANCE);
         VibeGramGhostMode.registerStateListener(INSTANCE);
         VibeGramSettingsRegistry.ensureAppearanceCategory();
 
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_APPEARANCE,
                 "vibegram_appearance_indicator",
+                20,
                 VibeGramStrings.text("Индикатор", "Indicator"),
                 VibeGramStrings.text(
-                        "При активном «Режиме призрака» добавляет значок 👻 в заголовки «Чатов» и «Контактов», а также рядом с именем в «Настройках» и «Профиле» без замены вашего эмодзи-статуса.",
-                        "When Ghost Mode is on, adds a 👻 indicator to Chats and Contacts headers and beside your name in Settings and self Profile without replacing your custom emoji status."
+                        "Работает при включённом «Режиме призрака». Добавляет значок 👻 в заголовки «Чатов» и «Контактов» и рядом с именем без замены эмодзи-статуса.",
+                        "Active when Ghost Mode is enabled. Adds a 👻 indicator to Chats and Contacts headers and beside your name without replacing your custom emoji status."
                 ),
                 VibeGramSettingItem.toggle(
                         KEY_SHOW_GHOST_BADGE,
@@ -453,6 +457,16 @@ public final class VibeGramGhostBadge implements
     public void onReset(Context context) {
         showGhostBadge = DEFAULT_ENABLED;
         refreshGhostBadgesNow();
+    }
+
+    @Override
+    public void appendDiagnostics(Context context, StringBuilder sb) {
+        boolean badge = VibeGramSettingsStore.getBoolean(
+                context,
+                KEY_SHOW_GHOST_BADGE,
+                DEFAULT_ENABLED
+        );
+        sb.append('\n').append("ghost_badge: ").append(VibeGramDiagnostics.onOff(badge));
     }
 
     private static String stripGhostTitleSuffix(String title) {

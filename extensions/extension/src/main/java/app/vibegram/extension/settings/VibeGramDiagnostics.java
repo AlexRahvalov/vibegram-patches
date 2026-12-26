@@ -14,8 +14,8 @@ import java.util.Locale;
 
 /**
  * Builds privacy-safe technical diagnostic summaries and prefilled GitHub Issue Form URLs
- * for VibeGram Patches. Never collects accounts, usernames, phone numbers, chat content,
- * API hashes, tokens, or hardware/device identifiers.
+ * for VibeGram Patches. Module states are supplied dynamically by registered
+ * VibeGramSettingsRegistry.DiagnosticProvider instances so keys and defaults are never duplicated.
  */
 public final class VibeGramDiagnostics {
     public static final String REPO_URL = "https://github.com/AlexRahvalov/VibeGram-Patches";
@@ -89,56 +89,26 @@ public final class VibeGramDiagnostics {
         StringBuilder sb = new StringBuilder(384);
         sb.append("vibegram: ").append(BuildConfig.VIBEGRAM_VERSION).append('\n');
         sb.append("telegram: ").append(getTelegramVersion(context)).append('\n');
-        sb.append("language: ").append(VibeGramStrings.getLanguageCode()).append('\n');
+        sb.append("language: ").append(VibeGramStrings.getLanguageCode());
 
         List<String> modules = VibeGramSettingsRegistry.getRegisteredModules();
-        sb.append("modules (").append(modules.size()).append("): ");
+        sb.append("\nmodules (").append(modules.size()).append("): ");
         for (int i = 0; i < modules.size(); i++) {
             if (i > 0) {
                 sb.append(", ");
             }
             sb.append(modules.get(i));
         }
-        sb.append('\n');
 
-        boolean amoled = VibeGramSettingsStore.getBoolean(context, "amoled_theme", true);
-        sb.append("amoled_theme: ").append(onOff(amoled)).append('\n');
-
-        boolean ghostMaster = VibeGramSettingsStore.getBoolean(context, "ghost_mode_enabled", false);
-        boolean ghostRead = VibeGramSettingsStore.getBoolean(context, "ghost_hide_read", false);
-        boolean ghostTyping = VibeGramSettingsStore.getBoolean(context, "ghost_hide_typing", false);
-        boolean ghostStories = VibeGramSettingsStore.getBoolean(context, "ghost_hide_story_views", false);
-        boolean ghostOnline = VibeGramSettingsStore.getBoolean(context, "ghost_hide_online", false);
-        boolean ghostLocal = VibeGramSettingsStore.getBoolean(context, "ghost_hide_local_online", false);
-        boolean ghostBadge = VibeGramSettingsStore.getBoolean(context, "ghost_show_badge", true);
-        boolean ghostDeferred = VibeGramSettingsStore.getBoolean(context, "ghost_deferred_send", false);
-        int ghostDelay = VibeGramSettingsStore.getInt(context, "ghost_deferred_delay_sec", 15);
-        sb.append("ghost_mode: ").append(onOff(ghostMaster))
-                .append(" (read=").append(onOff(ghostRead))
-                .append(", typing=").append(onOff(ghostTyping))
-                .append(", stories=").append(onOff(ghostStories))
-                .append(", online=").append(onOff(ghostOnline))
-                .append(", local_online=").append(onOff(ghostLocal))
-                .append(", badge=").append(onOff(ghostBadge))
-                .append(", deferred=").append(onOff(ghostDeferred))
-                .append('/').append(ghostDelay).append("s)\n");
-
-        boolean hideSponsored = VibeGramSettingsStore.getBoolean(
-                context, "hide_sponsored_messages", true
-        );
-        sb.append("hide_sponsored_messages: ").append(onOff(hideSponsored)).append('\n');
-
-        boolean copyForward = VibeGramSettingsStore.getBoolean(
-                context, "unlock_copy_forward", false
-        );
-        boolean screenshots = VibeGramSettingsStore.getBoolean(
-                context, "unlock_screenshots", false
-        );
-        sb.append("unlock_content: copy_forward=").append(onOff(copyForward))
-                .append(", screenshots=").append(onOff(screenshots)).append('\n');
-
-        boolean hideStories = VibeGramSettingsStore.getBoolean(context, "hide_stories", false);
-        sb.append("hide_stories: ").append(onOff(hideStories));
+        List<VibeGramSettingsRegistry.DiagnosticProvider> providers =
+                VibeGramSettingsRegistry.getDiagnosticProviders();
+        for (int i = 0; i < providers.size(); i++) {
+            try {
+                providers.get(i).appendDiagnostics(context, sb);
+            } catch (Throwable t) {
+                VibeGramLog.warn("diag.provider", t);
+            }
+        }
         return sb.toString();
     }
 
@@ -204,7 +174,7 @@ public final class VibeGramDiagnostics {
         }
     }
 
-    private static String onOff(boolean value) {
+    public static String onOff(boolean value) {
         return value ? "on" : "off";
     }
 

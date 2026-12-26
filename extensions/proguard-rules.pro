@@ -5,6 +5,8 @@
 -keep class VibeGramLocale { *; }
 -keep class VibeGramSettingsBridge { *; }
 -keep class VibeGramSettingsBridge$* { *; }
+-keep class VibeGramDialogs { *; }
+-keep class VibeGramDialogs$* { *; }
 -keep class VibeGramSettingsScreen { *; }
 -keep class VibeGramSettingsGroupScreen { *; }
 -keep class VibeGramAppearanceGroupScreen { *; }

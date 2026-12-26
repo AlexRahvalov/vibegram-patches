@@ -1,40 +1,33 @@
+import android.app.Activity;
 import android.content.Context;
-import android.os.SystemClock;
+import app.vibegram.extension.settings.VibeGramDiagnostics;
 import app.vibegram.extension.settings.VibeGramLog;
 import app.vibegram.extension.settings.VibeGramSettingItem;
 import app.vibegram.extension.settings.VibeGramSettingsCategory;
 import app.vibegram.extension.settings.VibeGramSettingsRegistry;
 import app.vibegram.extension.settings.VibeGramSettingsStore;
 import app.vibegram.extension.settings.VibeGramStrings;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.ui.ActionBar.e;
 
 /**
- * Ghost Mode / Privacy runtime controller for Telegram Android 13.4.6 (build 74211).
+ * Ghost Mode runtime coordinator for Telegram Android 13.4.6 (build 74211).
  *
- * Registers the Level-1 "Приватность" category (opening VibeGramPrivacyGroupScreen),
- * selectively blocks outgoing privacy-sensitive MTProto requests inside
- * ConnectionsManager.sendRequestInternal(TLObject, ...), pushes offline/online
- * status transitions immediately, overrides the local self-profile status label with
- * real last-seen time, and optionally defers outgoing messages via Telegram's native
- * scheduleDate (SendMessagesHelper.sendMessage / Lh4a.q0(Lf4a)).
- *
- * Disabling the master Ghost Mode toggle immediately disables all dependent sub-toggles
- * (preserving the user's previous sub-toggle selection to restore when re-enabled) and
- * restores normal Telegram online presence.
+ * Registers the Level-1 "Режим призрака / Ghost Mode" category (opening VibeGramPrivacyGroupScreen),
+ * filters outgoing MTProto requests inside ConnectionsManager.sendRequestInternal,
+ * and delegates deferred sending and online/last-seen handling to focused helpers.
  */
 public final class VibeGramGhostMode implements
         VibeGramSettingItem.ValueProvider,
         VibeGramSettingsCategory.ScreenFactory,
-        VibeGramSettingsRegistry.ResetListener {
+        VibeGramSettingsRegistry.ResetListener,
+        VibeGramSettingsRegistry.DiagnosticProvider {
     public static final String KEY_MASTER = "ghost_mode_enabled";
     public static final String KEY_HIDE_READ = "ghost_hide_read";
     public static final String KEY_HIDE_TYPING = "ghost_hide_typing";
@@ -43,7 +36,6 @@ public final class VibeGramGhostMode implements
     public static final String KEY_HIDE_LOCAL_ONLINE = "ghost_hide_local_online";
     public static final String KEY_DEFERRED_SEND = "ghost_deferred_send";
     public static final String KEY_DEFERRED_DELAY_SEC = "ghost_deferred_delay_sec";
-    private static final String KEY_LAST_OFFLINE_SEC = "ghost_last_offline_sec";
     private static final String KEY_SAVED_SUB_MASK = "ghost_saved_sub_mask";
 
     private static final int MASK_HIDE_READ = 1;
@@ -62,13 +54,6 @@ public final class VibeGramGhostMode implements
 
     private static final boolean DEFAULT_MASTER = false;
     private static final boolean DEFAULT_SUB_OPTION = false;
-    private static final int DEFAULT_DELAY_SEC = 15;
-    private static final int[] DELAY_OPTIONS_SEC = new int[] { 10, 15, 30 };
-    private static final long SUPPRESS_OPEN_SCHEDULED_WINDOW_MS = 1800L;
-    private static final int MAX_ACCOUNTS = 4;
-
-    // Bitmasks verified in Ljb3.B(J)Z and Ljb3.C(J)Z for Telegram 13.4.6 (build 74211).
-    private static final long SPECIAL_POSITIVE_DIALOG_MASK = 0x6000000000000000L;
 
     // Verified in resources.arsc of Telegram Android 13.4.6 (build 74211): drawable/settings_privacy.
     private static final int ICON_SETTINGS_PRIVACY = 0x7f0807e4;
@@ -106,13 +91,7 @@ public final class VibeGramGhostMode implements
     private static volatile boolean hideOnline = DEFAULT_SUB_OPTION;
     private static volatile boolean hideLocalOnline = DEFAULT_SUB_OPTION;
     private static volatile boolean deferredSend = DEFAULT_SUB_OPTION;
-    private static volatile int deferredDelaySec = DEFAULT_DELAY_SEC;
-    private static volatile int lastOfflineSec = 0;
-    private static volatile long lastDeferredSendElapsedMs = 0L;
-    private static volatile Field mcStatusSettingField;
-    private static volatile Field mcStatusSentField;
-    private static volatile Field mcLastStatusTimeField;
-    private static volatile Field mcStatusRequestField;
+    private static volatile int deferredDelaySec = VibeGramGhostDeferredSend.DEFAULT_DELAY_SEC;
 
     private VibeGramGhostMode() {
     }
@@ -172,7 +151,6 @@ public final class VibeGramGhostMode implements
                 VibeGramSettingsStore.setBoolean(context, KEY_MASTER, false);
             }
         } else {
-            // Ensure no stale dependent sub-toggles remain enabled while Ghost Mode is off.
             int staleMask = readStoredSubMask(context);
             if (staleMask != 0) {
                 int saved = VibeGramSettingsStore.getInt(context, KEY_SAVED_SUB_MASK, 0);
@@ -189,17 +167,22 @@ public final class VibeGramGhostMode implements
                 deferredSend = false;
             }
         }
-        deferredDelaySec = normalizeDelaySec(
-                VibeGramSettingsStore.getInt(context, KEY_DEFERRED_DELAY_SEC, DEFAULT_DELAY_SEC)
+        deferredDelaySec = VibeGramGhostDeferredSend.normalizeDelaySec(
+                VibeGramSettingsStore.getInt(
+                        context,
+                        KEY_DEFERRED_DELAY_SEC,
+                        VibeGramGhostDeferredSend.DEFAULT_DELAY_SEC
+                )
         );
-        lastOfflineSec = VibeGramSettingsStore.getInt(context, KEY_LAST_OFFLINE_SEC, 0);
+        VibeGramGhostLastSeen.loadRecordedOffline(context);
 
         VibeGramSettingsRegistry.registerPatchModule("ghost_mode");
         VibeGramSettingsRegistry.registerResetListener(INSTANCE);
+        VibeGramSettingsRegistry.registerDiagnosticProvider(INSTANCE);
 
         VibeGramSettingsRegistry.registerCategory(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
-                VibeGramStrings.text("Приватность", "Privacy"),
+                VibeGramStrings.text("Режим призрака", "Ghost Mode"),
                 INSTANCE,
                 "settings_privacy",
                 ICON_SETTINGS_PRIVACY,
@@ -211,10 +194,11 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_master",
+                10,
                 VibeGramStrings.text("Режим призрака", "Ghost Mode"),
                 VibeGramStrings.text(
-                        "Главный переключатель. При отключении выключает все зависимые параметры ниже и сразу возвращает обычный статус «в сети»; при повторном включении восстанавливает выбранные параметры.",
-                        "Master switch. Turning it off disables all dependent options below and immediately restores normal online status; turning it back on restores your selected options."
+                        "При отключении выключает все зависимые параметры и сразу возвращает статус «в сети»; при повторном включении восстанавливает выбранные параметры.",
+                        "Turning it off disables all dependent options and immediately restores online status; turning it back on restores your selected options."
                 ),
                 VibeGramSettingItem.toggle(
                         KEY_MASTER,
@@ -229,10 +213,17 @@ public final class VibeGramGhostMode implements
                 )
         );
 
+        registerHideActivitySection();
+        registerSendingSection();
+        registerProfileSection();
+    }
+
+    private static void registerHideActivitySection() {
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_filters",
-                VibeGramStrings.text("Что скрывать", "Hide activity"),
+                20,
+                VibeGramStrings.text("Скрывать активность", "Hide activity"),
                 null,
                 VibeGramSettingItem.toggle(
                         KEY_HIDE_READ,
@@ -250,7 +241,8 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_filters",
-                VibeGramStrings.text("Что скрывать", "Hide activity"),
+                20,
+                VibeGramStrings.text("Скрывать активность", "Hide activity"),
                 null,
                 VibeGramSettingItem.toggle(
                         KEY_HIDE_TYPING,
@@ -268,7 +260,8 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_filters",
-                VibeGramStrings.text("Что скрывать", "Hide activity"),
+                20,
+                VibeGramStrings.text("Скрывать активность", "Hide activity"),
                 null,
                 VibeGramSettingItem.toggle(
                         KEY_HIDE_STORY_VIEWS,
@@ -286,7 +279,8 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_filters",
-                VibeGramStrings.text("Что скрывать", "Hide activity"),
+                20,
+                VibeGramStrings.text("Скрывать активность", "Hide activity"),
                 null,
                 VibeGramSettingItem.toggle(
                         KEY_HIDE_ONLINE,
@@ -301,35 +295,14 @@ public final class VibeGramGhostMode implements
                         }
                 )
         );
-        VibeGramSettingsRegistry.registerSectionItem(
-                VibeGramSettingsRegistry.CATEGORY_PRIVACY,
-                "vibegram_privacy_filters",
-                VibeGramStrings.text("Что скрывать", "Hide activity"),
-                VibeGramStrings.text(
-                        "Применяется мгновенно без перезапуска Telegram.",
-                        "Applies immediately without restarting Telegram."
-                ),
-                VibeGramSettingItem.toggle(
-                        KEY_HIDE_LOCAL_ONLINE,
-                        VibeGramStrings.text(
-                                "Показывать время последней активности в профиле",
-                                "Show last seen time in profile"
-                        ),
-                        DEFAULT_SUB_OPTION,
-                        new VibeGramSettingItem.OnToggleListener() {
-                            @Override
-                            public void onToggle(Context ctx, boolean newValue) {
-                                hideLocalOnline = newValue;
-                                syncMasterAfterSubToggle(ctx, newValue, false);
-                            }
-                        }
-                )
-        );
+    }
 
+    private static void registerSendingSection() {
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_deferred",
-                VibeGramStrings.text("Отложенная отправка", "Deferred send"),
+                30,
+                VibeGramStrings.text("Отправка", "Sending"),
                 null,
                 VibeGramSettingItem.toggle(
                         KEY_DEFERRED_SEND,
@@ -343,7 +316,7 @@ public final class VibeGramGhostMode implements
                             public void onToggle(Context ctx, boolean newValue) {
                                 deferredSend = newValue;
                                 if (!newValue) {
-                                    lastDeferredSendElapsedMs = 0L;
+                                    VibeGramGhostDeferredSend.clearSuppressionWindow();
                                 }
                                 syncMasterAfterSubToggle(ctx, newValue, false);
                             }
@@ -353,10 +326,11 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
                 "vibegram_privacy_deferred",
-                VibeGramStrings.text("Отложенная отправка", "Deferred send"),
+                30,
+                VibeGramStrings.text("Отправка", "Sending"),
                 VibeGramStrings.text(
-                        "При активном «Режиме призрака» сообщения отправляются как отложенные на выбранную задержку, чтобы отправка не переводила аккаунт в «в сети». Не применяется в «Избранном», секретных чатах и ботах.",
-                        "When Ghost Mode is on, outgoing messages are scheduled by the chosen delay so sending keeps your account offline. Skipped in Saved Messages, secret chats, and bots."
+                        "Сообщения отправляются через очередь отложенных на выбранную задержку, чтобы не переводить аккаунт в «в сети». Не применяется в «Избранном», секретных чатах и ботах.",
+                        "Outgoing messages are scheduled by the chosen delay so sending keeps your account offline. Skipped in Saved Messages, secret chats, and bots."
                 ),
                 VibeGramSettingItem.action(
                         KEY_DEFERRED_DELAY_SEC,
@@ -365,49 +339,90 @@ public final class VibeGramGhostMode implements
                             @Override
                             public CharSequence getValue(Context ctx) {
                                 int sec = ctx != null
-                                        ? normalizeDelaySec(VibeGramSettingsStore.getInt(
-                                                ctx,
-                                                KEY_DEFERRED_DELAY_SEC,
-                                                deferredDelaySec
-                                        ))
+                                        ? VibeGramGhostDeferredSend.normalizeDelaySec(
+                                                VibeGramSettingsStore.getInt(
+                                                        ctx,
+                                                        KEY_DEFERRED_DELAY_SEC,
+                                                        deferredDelaySec
+                                                ))
                                         : deferredDelaySec;
                                 return sec + VibeGramStrings.pick(" сек", "s");
                             }
                         },
+                        new VibeGramSettingItem.VisibilityProvider() {
+                            @Override
+                            public boolean isVisible(Context ctx) {
+                                return ctx != null
+                                        ? VibeGramSettingsStore.getBoolean(
+                                                ctx, KEY_DEFERRED_SEND, deferredSend)
+                                        : deferredSend;
+                            }
+                        },
                         new VibeGramSettingItem.OnActionClickListener() {
                             @Override
-                            public void onClick(Context ctx, Runnable refreshList) {
-                                int current = ctx != null
-                                        ? normalizeDelaySec(VibeGramSettingsStore.getInt(
-                                                ctx,
-                                                KEY_DEFERRED_DELAY_SEC,
-                                                deferredDelaySec
-                                        ))
-                                        : deferredDelaySec;
-                                int next = nextDelaySec(current);
-                                deferredDelaySec = next;
-                                VibeGramSettingsStore.setInt(ctx, KEY_DEFERRED_DELAY_SEC, next);
-                                VibeGramSettingsRegistry.clearResetFeedback();
-                                if (refreshList != null) {
-                                    refreshList.run();
+                            public void onClick(final Context ctx, final Runnable refreshList) {
+                                final int[] options = VibeGramGhostDeferredSend.DELAY_OPTIONS_SEC;
+                                CharSequence[] labels = new CharSequence[options.length];
+                                String unit = VibeGramStrings.pick(" сек", "s");
+                                for (int i = 0; i < options.length; i++) {
+                                    labels[i] = options[i] + unit;
+                                }
+                                Activity activity = VibeGramSettingsRegistry.getHostActivity();
+                                if (activity != null) {
+                                    VibeGramDialogs.showChoiceList(
+                                            activity,
+                                            VibeGramStrings.pick(
+                                                    "Задержка отправки",
+                                                    "Send delay"
+                                            ),
+                                            labels,
+                                            new VibeGramDialogs.ChoiceCallback() {
+                                                @Override
+                                                public void onSelected(int index) {
+                                                    if (index >= 0 && index < options.length) {
+                                                        deferredDelaySec = options[index];
+                                                        VibeGramSettingsStore.setInt(
+                                                                ctx,
+                                                                KEY_DEFERRED_DELAY_SEC,
+                                                                options[index]
+                                                        );
+                                                        VibeGramSettingsRegistry.clearResetFeedback();
+                                                        if (refreshList != null) {
+                                                            refreshList.run();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    );
                                 }
                             }
                         }
                 )
         );
+    }
 
+    private static void registerProfileSection() {
         VibeGramSettingsRegistry.registerSectionItem(
                 VibeGramSettingsRegistry.CATEGORY_PRIVACY,
-                "vibegram_privacy_status",
-                VibeGramStrings.text("Состояние", "Status"),
-                null,
-                VibeGramSettingItem.info(
-                        "vibegram_privacy_summary",
-                        VibeGramStrings.text("Статус", "Status"),
-                        new VibeGramSettingItem.ValueProvider() {
+                "vibegram_privacy_profile",
+                40,
+                VibeGramStrings.text("Профиль", "Profile"),
+                VibeGramStrings.text(
+                        "Заменяет локальную надпись «в сети» в собственном профиле на реальное время последней активности при скрытии статуса «в сети».",
+                        "Replaces the local Online label in your own profile with real last-seen time when Hide online status is active."
+                ),
+                VibeGramSettingItem.toggle(
+                        KEY_HIDE_LOCAL_ONLINE,
+                        VibeGramStrings.text(
+                                "Показывать реальное время активности",
+                                "Show real last seen time"
+                        ),
+                        DEFAULT_SUB_OPTION,
+                        new VibeGramSettingItem.OnToggleListener() {
                             @Override
-                            public CharSequence getValue(Context ctx) {
-                                return buildStatusLabel(ctx, false);
+                            public void onToggle(Context ctx, boolean newValue) {
+                                hideLocalOnline = newValue;
+                                syncMasterAfterSubToggle(ctx, newValue, false);
                             }
                         }
                 )
@@ -425,8 +440,8 @@ public final class VibeGramGhostMode implements
                 applySubMask(target, mask);
             }
             if (hideOnline) {
-                recordOfflineNow(target);
-                pushOfflineNow();
+                VibeGramGhostLastSeen.recordOfflineNow(target, appContext);
+                VibeGramGhostLastSeen.pushOfflineNow();
             }
         } else {
             int activeMask = currentSubMask();
@@ -434,10 +449,10 @@ public final class VibeGramGhostMode implements
                 VibeGramSettingsStore.setInt(target, KEY_SAVED_SUB_MASK, activeMask);
             }
             masterEnabled = false;
-            lastDeferredSendElapsedMs = 0L;
+            VibeGramGhostDeferredSend.clearSuppressionWindow();
             applySubMask(target, 0);
-            clearOfflineTimestamp(target);
-            pushOnlineNow();
+            VibeGramGhostLastSeen.clearOfflineTimestamp(target, appContext);
+            VibeGramGhostLastSeen.pushOnlineNow();
         }
         notifyStateListeners();
     }
@@ -455,26 +470,26 @@ public final class VibeGramGhostMode implements
                 masterEnabled = true;
                 VibeGramSettingsStore.setBoolean(target, KEY_MASTER, true);
                 if (hideOnline) {
-                    recordOfflineNow(target);
-                    pushOfflineNow();
+                    VibeGramGhostLastSeen.recordOfflineNow(target, appContext);
+                    VibeGramGhostLastSeen.pushOfflineNow();
                 }
                 notifyStateListeners();
             } else if (isOnlineToggle) {
-                recordOfflineNow(target);
-                pushOfflineNow();
+                VibeGramGhostLastSeen.recordOfflineNow(target, appContext);
+                VibeGramGhostLastSeen.pushOfflineNow();
             }
         } else {
             if (isOnlineToggle) {
-                clearOfflineTimestamp(target);
-                pushOnlineNow();
+                VibeGramGhostLastSeen.clearOfflineTimestamp(target, appContext);
+                VibeGramGhostLastSeen.pushOnlineNow();
             }
             if (mask == 0 && masterEnabled) {
                 masterEnabled = false;
-                lastDeferredSendElapsedMs = 0L;
+                VibeGramGhostDeferredSend.clearSuppressionWindow();
                 VibeGramSettingsStore.setBoolean(target, KEY_MASTER, false);
-                clearOfflineTimestamp(target);
+                VibeGramGhostLastSeen.clearOfflineTimestamp(target, appContext);
                 if (!isOnlineToggle) {
-                    pushOnlineNow();
+                    VibeGramGhostLastSeen.pushOnlineNow();
                 }
                 notifyStateListeners();
             } else if (mask != 0) {
@@ -545,10 +560,6 @@ public final class VibeGramGhostMode implements
         VibeGramSettingsStore.setBoolean(ctx, KEY_DEFERRED_SEND, deferredSend);
     }
 
-    /**
-     * Fast-path MTProto request gate invoked at entry of ConnectionsManager.sendRequestInternal.
-     * Returns true to drop the outgoing request cleanly without touching the network.
-     */
     public static boolean shouldBlockRequest(TLObject request) {
         if (!masterEnabled || request == null) {
             return false;
@@ -574,83 +585,19 @@ public final class VibeGramGhostMode implements
         return false;
     }
 
-    /**
-     * Invoked at entry of SendMessagesHelper.sendMessage(SendMessageParams) (Lh4a.q0(Lf4a)).
-     * Automatically assigns a short future scheduleDate when Ghost Mode + Deferred Send are active,
-     * so Telegram delivers the message via its native scheduled queue without flipping online status.
-     */
     public static void applyDeferredSend(vc0 sender, f4a params) {
-        if (!masterEnabled || !deferredSend || sender == null || params == null) {
+        if (!masterEnabled || !deferredSend) {
             return;
         }
-        try {
-            // Respect manual scheduleDate (A) and quick-reply shortcuts (C).
-            if (params.A != 0 || params.C != 0) {
-                return;
-            }
-            long dialogId = params.p;
-            if (dialogId == 0L) {
-                return;
-            }
-            // Skip encrypted (secret) chats and folder/special positive dialog IDs.
-            if (dialogId > 0L && (dialogId & SPECIAL_POSITIVE_DIALOG_MASK) != 0L) {
-                return;
-            }
-            int account = sender.currentAccount;
-            // Skip Saved Messages (sending to self).
-            a6c userConfig = a6c.h(account);
-            if (userConfig != null && dialogId == userConfig.e()) {
-                return;
-            }
-            // Skip bots (Telegram rejects scheduled messages to bots).
-            if (dialogId > 0L) {
-                x87 controller = x87.s1(account);
-                if (controller != null) {
-                    TLRPC.User user = controller.X1(Long.valueOf(dialogId));
-                    if (user != null && user.bot) {
-                        return;
-                    }
-                }
-            }
-            ConnectionsManager cm = ConnectionsManager.getInstance(account);
-            int now = cm != null ? cm.getCurrentTime() : 0;
-            if (now <= 0) {
-                now = (int) (System.currentTimeMillis() / 1000L);
-            }
-            params.A = now + normalizeDelaySec(deferredDelaySec);
-            lastDeferredSendElapsedMs = SystemClock.elapsedRealtime();
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.applyDeferredSend", t);
-        }
+        VibeGramGhostDeferredSend.applyDeferredSend(sender, params, deferredDelaySec);
     }
 
-    /**
-     * Prevents ChatActivity.openScheduledMessages (Lvr1.za(IZ)V) from hijacking the active chat
-     * right after an automatic Ghost Mode deferred send, while preserving manual taps on the
-     * scheduled messages icon.
-     */
     public static boolean shouldSuppressOpenScheduled() {
-        if (!masterEnabled || !deferredSend) {
-            lastDeferredSendElapsedMs = 0L;
-            return false;
-        }
-        long ts = lastDeferredSendElapsedMs;
-        if (ts <= 0L) {
-            return false;
-        }
-        long elapsed = SystemClock.elapsedRealtime() - ts;
-        if (elapsed >= 0L && elapsed < SUPPRESS_OPEN_SCHEDULED_WINDOW_MS) {
-            return true;
-        }
-        lastDeferredSendElapsedMs = 0L;
-        return false;
+        return VibeGramGhostDeferredSend.shouldSuppressOpenScheduled(
+                masterEnabled && deferredSend
+        );
     }
 
-    /**
-     * Optional local status override for LocaleController.formatUserStatus(account, user, isOnline, ...).
-     * Returns Telegram's native formatted last-seen timestamp for the local user (user.self == true)
-     * when Ghost Mode hides online status.
-     */
     public static String getLocalSelfStatus(int account, TLRPC.User user, boolean[] isOnline) {
         if (!masterEnabled || !hideOnline || !hideLocalOnline || user == null) {
             return null;
@@ -662,235 +609,18 @@ public final class VibeGramGhostMode implements
             if (isOnline != null && isOnline.length > 0) {
                 isOnline[0] = false;
             }
-            return formatLocalLastSeen(account, user);
+            return VibeGramGhostLastSeen.formatLocalLastSeen(account, user, appContext);
         } catch (Throwable t) {
             VibeGramLog.warn("ghost.getLocalSelfStatus", t);
             return null;
         }
     }
 
-    /**
-     * Local status override for ProfileActivity's direct self-profile R.string.Online lookup.
-     * Formats the local user's real offline timestamp (or recorded Ghost Mode offline time)
-     * via Telegram's native LocaleController.formatDateOnline (Ln76.w).
-     */
     public static String overrideLocalProfileOnline(String original) {
         if (masterEnabled && hideOnline && hideLocalOnline) {
-            try {
-                int account = a6c.t0;
-                if (account < 0 || account >= MAX_ACCOUNTS) {
-                    account = 0;
-                }
-                String formatted = formatLocalLastSeen(account, null);
-                if (formatted != null && formatted.length() > 0) {
-                    return formatted;
-                }
-            } catch (Throwable t) {
-                VibeGramLog.warn("ghost.overrideLocalProfileOnline", t);
-            }
-            VibeGramLocale.install();
-            return VibeGramStrings.pick("был(а) недавно", "last seen recently");
+            return VibeGramGhostLastSeen.overrideLocalProfileOnline(appContext);
         }
         return original;
-    }
-
-    private static String formatLocalLastSeen(int account, TLRPC.User user) {
-        int now = getServerTimeSec(account);
-        TLRPC.User selfUser = user;
-        if (selfUser == null) {
-            try {
-                a6c userConfig = a6c.h(account);
-                if (userConfig != null) {
-                    long selfId = userConfig.e();
-                    if (selfId > 0L) {
-                        x87 controller = x87.s1(account);
-                        if (controller != null) {
-                            selfUser = controller.X1(Long.valueOf(selfId));
-                        }
-                    }
-                }
-            } catch (Throwable t) {
-                VibeGramLog.warn("ghost.resolveSelfUser", t);
-            }
-        }
-
-        int ts = 0;
-        if (selfUser != null && selfUser.status != null) {
-            int expires = selfUser.status.expires;
-            // Positive expires <= now is Telegram's real server-side TL_userStatusOffline.was_online.
-            if (expires > 0 && expires <= now) {
-                ts = expires;
-            }
-        }
-        if (ts <= 0) {
-            int recorded = lastOfflineSec;
-            if (recorded > 0 && recorded <= now) {
-                ts = recorded;
-            } else {
-                ts = now;
-                lastOfflineSec = now;
-                VibeGramSettingsStore.setInt(appContext, KEY_LAST_OFFLINE_SEC, now);
-            }
-        }
-
-        try {
-            String formatted = n76.w((long) ts, null);
-            if (formatted != null && formatted.length() > 0) {
-                return formatted;
-            }
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.formatDateOnline", t);
-        }
-        VibeGramLocale.install();
-        return VibeGramStrings.pick("был(а) недавно", "last seen recently");
-    }
-
-    private static int getServerTimeSec(int account) {
-        try {
-            ConnectionsManager cm = ConnectionsManager.getInstance(account);
-            if (cm != null) {
-                int t = cm.getCurrentTime();
-                if (t > 0) {
-                    return t;
-                }
-            }
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.getServerTime", t);
-        }
-        return (int) (System.currentTimeMillis() / 1000L);
-    }
-
-    private static void recordOfflineNow(Context ctx) {
-        int account = 0;
-        try {
-            int selected = a6c.t0;
-            if (selected >= 0 && selected < MAX_ACCOUNTS) {
-                account = selected;
-            }
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.recordOfflineAccount", t);
-        }
-        int now = getServerTimeSec(account);
-        lastOfflineSec = now;
-        Context target = ctx != null ? ctx : appContext;
-        VibeGramSettingsStore.setInt(target, KEY_LAST_OFFLINE_SEC, now);
-    }
-
-    private static void clearOfflineTimestamp(Context ctx) {
-        lastOfflineSec = 0;
-        Context target = ctx != null ? ctx : appContext;
-        VibeGramSettingsStore.setInt(target, KEY_LAST_OFFLINE_SEC, 0);
-    }
-
-    private static void pushOfflineNow() {
-        for (int account = 0; account < MAX_ACCOUNTS; account++) {
-            try {
-                if (!isAccountLoggedIn(account)) {
-                    continue;
-                }
-                ConnectionsManager cm = ConnectionsManager.getInstance(account);
-                if (cm == null) {
-                    continue;
-                }
-                TL_account.updateStatus req = new TL_account.updateStatus();
-                req.offline = true;
-                cm.sendRequest(req, null);
-            } catch (Throwable t) {
-                VibeGramLog.warn("ghost.pushOffline", t);
-            }
-        }
-    }
-
-    /**
-     * Restores normal Telegram online presence immediately when Ghost Mode (or Hide Online)
-     * is disabled: resets MessagesController's cached status state (G2/H2/E2/F2) so periodic
-     * heartbeats resume cleanly, and pushes an immediate TL_account.updateStatus(offline=false).
-     */
-    private static void pushOnlineNow() {
-        for (int account = 0; account < MAX_ACCOUNTS; account++) {
-            try {
-                if (!isAccountLoggedIn(account)) {
-                    continue;
-                }
-                resetMessagesControllerStatusState(account);
-                ConnectionsManager cm = ConnectionsManager.getInstance(account);
-                if (cm == null) {
-                    continue;
-                }
-                TL_account.updateStatus req = new TL_account.updateStatus();
-                req.offline = false;
-                cm.sendRequest(req, null);
-            } catch (Throwable t) {
-                VibeGramLog.warn("ghost.pushOnline", t);
-            }
-        }
-    }
-
-    private static boolean isAccountLoggedIn(int account) {
-        try {
-            a6c userConfig = a6c.h(account);
-            return userConfig != null && userConfig.e() > 0L;
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.isAccountLoggedIn", t);
-            return account == 0;
-        }
-    }
-
-    private static void resetMessagesControllerStatusState(int account) {
-        try {
-            x87 controller = x87.s1(account);
-            if (controller == null) {
-                return;
-            }
-            Field fSetting = mcStatusSettingField;
-            if (fSetting == null) {
-                fSetting = x87.class.getDeclaredField("G2");
-                fSetting.setAccessible(true);
-                mcStatusSettingField = fSetting;
-            }
-            Field fSent = mcStatusSentField;
-            if (fSent == null) {
-                fSent = x87.class.getDeclaredField("H2");
-                fSent.setAccessible(true);
-                mcStatusSentField = fSent;
-            }
-            Field fTime = mcLastStatusTimeField;
-            if (fTime == null) {
-                fTime = x87.class.getDeclaredField("E2");
-                fTime.setAccessible(true);
-                mcLastStatusTimeField = fTime;
-            }
-            Field fReq = mcStatusRequestField;
-            if (fReq == null) {
-                fReq = x87.class.getDeclaredField("F2");
-                fReq.setAccessible(true);
-                mcStatusRequestField = fReq;
-            }
-            fSetting.setByte(controller, (byte) 0);
-            fSent.setBoolean(controller, false);
-            fTime.setLong(controller, 0L);
-            fReq.setInt(controller, 0);
-        } catch (Throwable t) {
-            VibeGramLog.warn("ghost.resetStatusState", t);
-        }
-    }
-
-    private static int normalizeDelaySec(int value) {
-        for (int i = 0; i < DELAY_OPTIONS_SEC.length; i++) {
-            if (DELAY_OPTIONS_SEC[i] == value) {
-                return value;
-            }
-        }
-        return DEFAULT_DELAY_SEC;
-    }
-
-    private static int nextDelaySec(int current) {
-        for (int i = 0; i < DELAY_OPTIONS_SEC.length; i++) {
-            if (DELAY_OPTIONS_SEC[i] == current) {
-                return DELAY_OPTIONS_SEC[(i + 1) % DELAY_OPTIONS_SEC.length];
-            }
-        }
-        return DEFAULT_DELAY_SEC;
     }
 
     @Override
@@ -908,55 +638,71 @@ public final class VibeGramGhostMode implements
         hideOnline = DEFAULT_SUB_OPTION;
         hideLocalOnline = DEFAULT_SUB_OPTION;
         deferredSend = DEFAULT_SUB_OPTION;
-        deferredDelaySec = DEFAULT_DELAY_SEC;
-        lastOfflineSec = 0;
-        lastDeferredSendElapsedMs = 0L;
+        deferredDelaySec = VibeGramGhostDeferredSend.DEFAULT_DELAY_SEC;
+        VibeGramGhostLastSeen.resetInMemory();
+        VibeGramGhostDeferredSend.clearSuppressionWindow();
         if (wasActive) {
-            pushOnlineNow();
+            VibeGramGhostLastSeen.pushOnlineNow();
         }
         notifyStateListeners();
     }
 
     @Override
     public CharSequence getValue(Context context) {
-        return buildStatusLabel(context, true);
-    }
-
-    private static CharSequence buildStatusLabel(Context context, boolean compact) {
         boolean active = context != null
                 ? VibeGramSettingsStore.getBoolean(context, KEY_MASTER, masterEnabled)
                 : masterEnabled;
         if (!active) {
-            return compact
-                    ? VibeGramStrings.pick("Выкл", "Off")
-                    : VibeGramStrings.pick("Выключен", "Disabled");
+            return VibeGramStrings.pick("Выкл", "Off");
+        }
+        int count = countActiveStoredSubToggles(context);
+        if (count == 0) {
+            return VibeGramStrings.pick("Без фильтров", "No filters");
+        }
+        return VibeGramStrings.pick("Активно: ", "Active: ") + count + "/6";
+    }
+
+    private static int countActiveStoredSubToggles(Context context) {
+        if (context == null) {
+            return Integer.bitCount(currentSubMask());
         }
         int count = 0;
-        if (context != null ? VibeGramSettingsStore.getBoolean(context, KEY_HIDE_READ, hideRead) : hideRead) {
-            count++;
-        }
-        if (context != null ? VibeGramSettingsStore.getBoolean(context, KEY_HIDE_TYPING, hideTyping) : hideTyping) {
-            count++;
-        }
-        if (context != null ? VibeGramSettingsStore.getBoolean(context, KEY_HIDE_STORY_VIEWS, hideStoryViews) : hideStoryViews) {
-            count++;
-        }
-        if (context != null ? VibeGramSettingsStore.getBoolean(context, KEY_HIDE_ONLINE, hideOnline) : hideOnline) {
-            count++;
-        }
-        boolean deferred = context != null
-                ? VibeGramSettingsStore.getBoolean(context, KEY_DEFERRED_SEND, deferredSend)
-                : deferredSend;
-        if (deferred) {
-            count++;
-        }
-        if (count == 0) {
-            return compact
-                    ? VibeGramStrings.pick("Фильтры выкл", "Filters off")
-                    : VibeGramStrings.pick("Без активных фильтров", "No active filters");
-        }
-        return compact
-                ? (VibeGramStrings.pick("Режим призрака (", "Ghost Mode (") + count + "/5)")
-                : (VibeGramStrings.pick("Включён (", "Enabled (") + count + "/5)");
+        if (VibeGramSettingsStore.getBoolean(context, KEY_HIDE_READ, hideRead)) count++;
+        if (VibeGramSettingsStore.getBoolean(context, KEY_HIDE_TYPING, hideTyping)) count++;
+        if (VibeGramSettingsStore.getBoolean(context, KEY_HIDE_STORY_VIEWS, hideStoryViews)) count++;
+        if (VibeGramSettingsStore.getBoolean(context, KEY_HIDE_ONLINE, hideOnline)) count++;
+        if (VibeGramSettingsStore.getBoolean(context, KEY_HIDE_LOCAL_ONLINE, hideLocalOnline)) count++;
+        if (VibeGramSettingsStore.getBoolean(context, KEY_DEFERRED_SEND, deferredSend)) count++;
+        return count;
+    }
+
+    @Override
+    public void appendDiagnostics(Context context, StringBuilder sb) {
+        boolean m = VibeGramSettingsStore.getBoolean(context, KEY_MASTER, DEFAULT_MASTER);
+        boolean r = VibeGramSettingsStore.getBoolean(context, KEY_HIDE_READ, DEFAULT_SUB_OPTION);
+        boolean t = VibeGramSettingsStore.getBoolean(context, KEY_HIDE_TYPING, DEFAULT_SUB_OPTION);
+        boolean s = VibeGramSettingsStore.getBoolean(
+                context, KEY_HIDE_STORY_VIEWS, DEFAULT_SUB_OPTION);
+        boolean o = VibeGramSettingsStore.getBoolean(context, KEY_HIDE_ONLINE, DEFAULT_SUB_OPTION);
+        boolean l = VibeGramSettingsStore.getBoolean(
+                context, KEY_HIDE_LOCAL_ONLINE, DEFAULT_SUB_OPTION);
+        boolean d = VibeGramSettingsStore.getBoolean(
+                context, KEY_DEFERRED_SEND, DEFAULT_SUB_OPTION);
+        int delay = VibeGramGhostDeferredSend.normalizeDelaySec(
+                VibeGramSettingsStore.getInt(
+                        context,
+                        KEY_DEFERRED_DELAY_SEC,
+                        VibeGramGhostDeferredSend.DEFAULT_DELAY_SEC
+                )
+        );
+        sb.append('\n')
+                .append("ghost_mode: ").append(VibeGramDiagnostics.onOff(m))
+                .append(" (read=").append(VibeGramDiagnostics.onOff(r))
+                .append(", typing=").append(VibeGramDiagnostics.onOff(t))
+                .append(", stories=").append(VibeGramDiagnostics.onOff(s))
+                .append(", online=").append(VibeGramDiagnostics.onOff(o))
+                .append(", local_online=").append(VibeGramDiagnostics.onOff(l))
+                .append(", deferred=").append(VibeGramDiagnostics.onOff(d))
+                .append('/').append(delay).append("s)");
     }
 }

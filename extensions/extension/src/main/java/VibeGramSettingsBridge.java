@@ -1,3 +1,4 @@
+import android.app.Activity;
 import android.content.Context;
 import android.content.res.Resources;
 import app.vibegram.extension.settings.VibeGramSettingsCategory;
@@ -45,6 +46,27 @@ public final class VibeGramSettingsBridge {
                     @Override
                     public e createScreen(String categoryId) {
                         return new VibeGramAppearanceGroupScreen();
+                    }
+                }
+        );
+        VibeGramSettingsRegistry.setConfirmResetHandler(
+                new VibeGramSettingsRegistry.ConfirmResetHandler() {
+                    @Override
+                    public void confirmReset(Activity activity, Runnable onConfirmed) {
+                        VibeGramDialogs.showConfirm(
+                                activity,
+                                VibeGramStrings.pick(
+                                        "Сбросить настройки?",
+                                        "Reset settings?"
+                                ),
+                                VibeGramStrings.pick(
+                                        "Все параметры VibeGram вернутся к значениям по умолчанию.",
+                                        "All VibeGram patch settings will be restored to defaults."
+                                ),
+                                VibeGramStrings.pick("Сбросить", "Reset"),
+                                VibeGramStrings.pick("Отмена", "Cancel"),
+                                onConfirmed
+                        );
                     }
                 }
         );

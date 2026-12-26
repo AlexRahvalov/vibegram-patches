@@ -115,8 +115,8 @@ public final class VibeGramSettingsScreen extends s4c {
                         "Enabled patch settings categories will appear here."
                 )
                 : VibeGramStrings.pick(
-                        "Выберите категорию, чтобы открыть её разделы и параметры.",
-                        "Select a category to open its sections and options."
+                        "Изменения применяются сразу без перезапуска Telegram.",
+                        "Changes apply immediately without restarting Telegram."
                 );
         items.add(h3c.D(footer));
     }

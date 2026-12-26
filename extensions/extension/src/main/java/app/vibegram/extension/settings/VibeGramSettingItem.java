@@ -17,6 +17,10 @@ public final class VibeGramSettingItem {
         CharSequence getValue(Context context);
     }
 
+    public interface VisibilityProvider {
+        boolean isVisible(Context context);
+    }
+
     public interface OnToggleListener {
         void onToggle(Context context, boolean newValue);
     }
@@ -30,6 +34,7 @@ public final class VibeGramSettingItem {
     private final VibeGramStrings.TextProvider titleProvider;
     private final boolean defaultBoolean;
     private final ValueProvider valueProvider;
+    private final VisibilityProvider visibilityProvider;
     private final OnToggleListener toggleListener;
     private final OnActionClickListener actionClickListener;
 
@@ -39,6 +44,7 @@ public final class VibeGramSettingItem {
             VibeGramStrings.TextProvider titleProvider,
             boolean defaultBoolean,
             ValueProvider valueProvider,
+            VisibilityProvider visibilityProvider,
             OnToggleListener toggleListener,
             OnActionClickListener actionClickListener
     ) {
@@ -47,6 +53,7 @@ public final class VibeGramSettingItem {
         this.titleProvider = titleProvider;
         this.defaultBoolean = defaultBoolean;
         this.valueProvider = valueProvider;
+        this.visibilityProvider = visibilityProvider;
         this.toggleListener = toggleListener;
         this.actionClickListener = actionClickListener;
     }
@@ -72,6 +79,7 @@ public final class VibeGramSettingItem {
                 titleProvider,
                 defaultValue,
                 null,
+                null,
                 listener,
                 null
         );
@@ -83,7 +91,7 @@ public final class VibeGramSettingItem {
             ValueProvider valueProvider,
             OnActionClickListener clickListener
     ) {
-        return action(key, VibeGramStrings.literal(title), valueProvider, clickListener);
+        return action(key, VibeGramStrings.literal(title), valueProvider, null, clickListener);
     }
 
     public static VibeGramSettingItem action(
@@ -92,12 +100,23 @@ public final class VibeGramSettingItem {
             ValueProvider valueProvider,
             OnActionClickListener clickListener
     ) {
+        return action(key, titleProvider, valueProvider, null, clickListener);
+    }
+
+    public static VibeGramSettingItem action(
+            String key,
+            VibeGramStrings.TextProvider titleProvider,
+            ValueProvider valueProvider,
+            VisibilityProvider visibilityProvider,
+            OnActionClickListener clickListener
+    ) {
         return new VibeGramSettingItem(
                 Type.ACTION,
                 key,
                 titleProvider,
                 false,
                 valueProvider,
+                visibilityProvider,
                 null,
                 clickListener
         );
@@ -140,6 +159,7 @@ public final class VibeGramSettingItem {
                 false,
                 valueProvider,
                 null,
+                null,
                 null
         );
     }
@@ -158,6 +178,10 @@ public final class VibeGramSettingItem {
 
     public boolean getDefaultBoolean() {
         return defaultBoolean;
+    }
+
+    public boolean isVisible(Context context) {
+        return visibilityProvider == null || visibilityProvider.isVisible(context);
     }
 
     public CharSequence getValue(Context context) {
